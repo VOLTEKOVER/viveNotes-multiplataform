@@ -12,7 +12,6 @@ import com.vivenotes.data.PictureLibrary
 import com.vivenotes.diagnostics.DebugLog
 import com.vivenotes.ink.desktopGeometry
 import com.vivenotes.localization.Strings
-import com.vivenotes.typst.TypstRenderer
 import com.vivenotes.workspace.WorkspaceState
 import java.io.Closeable
 
@@ -26,7 +25,6 @@ class JvmMdTypistConverter(
     private val client: LocalAiClient,
     private val log: DebugLog = DebugLog(),
     private val pictures: PictureLibrary? = null,
-    private val renderer: TypstRenderer? = null,
 ) : MdTypistConverter, Closeable {
     private var ownedEngine: Closeable? = null
     private val engine: InkRecognitionEngine by lazy {
@@ -41,7 +39,7 @@ class JvmMdTypistConverter(
     ): MdTypistConversionResult {
         val page = state.selectedPage
             ?: return MdTypistConversionResult.Failure(Strings.md_typist_no_page)
-        val elements = describePage(page, pictures, renderer)
+        val elements = describePage(page, pictures)
         var handwriting = ""
         val figures = mutableListOf<MdTypistFigure>()
         val ink = page.ink

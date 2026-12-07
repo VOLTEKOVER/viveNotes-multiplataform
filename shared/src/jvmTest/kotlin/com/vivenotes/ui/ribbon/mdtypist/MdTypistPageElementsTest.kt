@@ -68,7 +68,7 @@ class MdTypistPageElementsTest {
 
     @Test
     fun `describes typed text formulas pictures tables shapes and graphs`() = runBlocking {
-        val elements = describePage(page(), pictures, renderer = null)
+        val elements = describePage(page(), pictures)
         val input = elements.input
 
         assertEquals(listOf("image-1.png", "shape-1.png", "graph-1.png"), input.imageNames)
@@ -86,7 +86,7 @@ class MdTypistPageElementsTest {
 
     @Test
     fun `prompt and fallback carry every element`() = runBlocking {
-        val input = describePage(page(), pictures, renderer = null).input.copy(handwriting = "CIAO")
+        val input = describePage(page(), pictures).input.copy(handwriting = "CIAO")
         val prompt = MdTypistPrompts.prompt(input)
         val markdown = MdTypistPrompts.fallback(MdTypistFormat.Markdown, input)
         val typst = MdTypistPrompts.fallback(MdTypistFormat.Typst, input)
@@ -109,7 +109,7 @@ class MdTypistPageElementsTest {
 
     @Test
     fun `document restores every element the model omitted`() = runBlocking {
-        val input = describePage(page(), pictures, renderer = null).input.copy(handwriting = "CIAO")
+        val input = describePage(page(), pictures).input.copy(handwriting = "CIAO")
         val markdown = MdTypistPrompts.document(
             MdTypistFormat.Markdown, input, "# Reazioni\n\nUna sola frase.",
         )

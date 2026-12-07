@@ -28,8 +28,6 @@ import com.vivenotes.data.NotebookFiles
 import com.vivenotes.data.PictureLibrary
 import com.vivenotes.data.VideoThumbnailSource
 import com.vivenotes.diagnostics.DebugLog
-import com.vivenotes.typst.TypstRenderer
-import com.vivenotes.typst.UnsupportedTypstRenderer
 import com.vivenotes.ui.canvas.LocalClipboardHtml
 import com.vivenotes.ui.ribbon.mdtypist.MdTypistConverter
 import com.vivenotes.ui.ribbon.mdtypist.MdTypistExporter
@@ -92,8 +90,6 @@ fun App(
     mdTypistExporter: MdTypistExporter? = null,
     mdTypistAiSettings: LocalAiSettings = LocalAiSettings(),
     onMdTypistAiSettingsChange: (LocalAiSettings) -> Unit = {},
-    /** Compiles pasted Typst/CeTZ diagrams; without one the Draw panel is not offered. */
-    typstRenderer: TypstRenderer = UnsupportedTypstRenderer,
     appVersion: String = Strings.development,
     search: com.vivenotes.search.ContentSearchService? = null,
     debugLog: DebugLog = remember { DebugLog() },
@@ -144,7 +140,6 @@ fun App(
                     mdTypistConverter = mdTypistConverter, mdTypistExporter = mdTypistExporter,
                     mdTypistAiSettings = mdTypistAiSettings,
                     onMdTypistAiSettingsChange = onMdTypistAiSettingsChange,
-                    typstRenderer = typstRenderer,
                     appVersion = appVersion, search = search, onOpenSearchPage = session::openSearchPage,
                     debugLog = debugLog, developmentBuild = developmentBuild, onDarkThemeChange = onDarkThemeChange,
                     updates = updates)

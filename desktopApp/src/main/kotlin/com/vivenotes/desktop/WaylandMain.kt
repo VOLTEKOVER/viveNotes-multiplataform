@@ -11,7 +11,6 @@ import com.vivenotes.desktop.rendering.WaylandRendering
 import com.vivenotes.diagnostics.DebugLog
 import com.vivenotes.data.NotebookFiles
 import com.vivenotes.data.PictureLibrary
-import com.vivenotes.typst.JvmTypstRenderer
 import com.vivenotes.workspace.WorkspaceState
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.Flow
@@ -33,7 +32,6 @@ internal fun launchWayland(notes: DesktopNotes, profile: DesktopProfile, log: De
     WaylandRendering.prepare()
     DesktopTouch.startWayland(log)
     notes.start()
-    val typstRenderer = notes.typstRenderer
     val monitor = primaryMonitorArea()
     val initialSize = initialWindowSize(monitor)
 
@@ -57,7 +55,7 @@ internal fun launchWayland(notes: DesktopNotes, profile: DesktopProfile, log: De
             monitor.workArea.y + (monitor.workArea.height - initialSize.height) / 2)
         frame.contentPane.add(createWaylandContent(notes, notes.pictures(frame), notes.notebookFiles(frame),
             notes.pdfExporter(frame), notes.fileImporter(frame), log, profile, onDarkThemeChange = { titleBar.dark = it },
-            updates = updates, typstRenderer = typstRenderer))
+            updates = updates))
         frame.isVisible = true
         updates?.start()
         DesktopTouch.attachPointers(frame, log)
@@ -78,7 +76,7 @@ private fun createWaylandContent(notes: DesktopNotes, pictures: PictureLibrary, 
                                  pdfExporter: com.vivenotes.pdf.PdfExportService,
                                  fileImporter: com.vivenotes.fileimport.FileImportService, log: DebugLog,
                                  profile: DesktopProfile, onDarkThemeChange: (Boolean) -> Unit,
-                                 updates: DesktopUpdates?, typstRenderer: JvmTypstRenderer): PopupLayerHost {
+                                 updates: DesktopUpdates?): PopupLayerHost {
     val panel = waylandComposePanel(log)
     val host = PopupLayerHost(panel, log)
     panel.windowContainer = host
@@ -109,7 +107,6 @@ private fun createWaylandContent(notes: DesktopNotes, pictures: PictureLibrary, 
             mdTypistExporter = notes.mdTypistExporter,
             mdTypistAiSettings = notes.localAiSettings,
             onMdTypistAiSettingsChange = notes::updateLocalAiSettings,
-            typstRenderer = typstRenderer,
             appVersion = DesktopBuildInfo.version, debugLog = log, developmentBuild = profile.developmentBuild,
             clipboardHtml = notes.clipboardHtml, onDarkThemeChange = onDarkThemeChange, updates = updates)
     }

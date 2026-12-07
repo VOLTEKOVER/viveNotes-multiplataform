@@ -150,7 +150,6 @@ private fun launchStandardWindow(notes: DesktopNotes, profile: DesktopProfile, l
                     mdTypistExporter = notes.mdTypistExporter,
                     mdTypistAiSettings = notes.localAiSettings,
                     onMdTypistAiSettingsChange = notes::updateLocalAiSettings,
-                    typstRenderer = notes.typstRenderer,
                     appVersion = DesktopBuildInfo.version, debugLog = log, developmentBuild = profile.developmentBuild,
                     clipboardHtml = notes.clipboardHtml, onDarkThemeChange = { titleBar.dark = it }, updates = updates)
             }

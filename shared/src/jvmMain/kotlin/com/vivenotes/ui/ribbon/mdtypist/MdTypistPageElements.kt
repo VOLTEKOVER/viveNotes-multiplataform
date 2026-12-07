@@ -9,9 +9,6 @@ import com.vivenotes.model.Outline
 import com.vivenotes.pdf.PageRenderer
 import com.vivenotes.pdf.PdfCanvasColors
 import com.vivenotes.pdf.PdfShift
-import com.vivenotes.typst.TypstDiagramSourceCodec
-import com.vivenotes.typst.TypstRenderResult
-import com.vivenotes.typst.TypstRenderer
 import com.vivenotes.workspace.PageSummary
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Surface
@@ -30,7 +27,6 @@ internal data class MdTypistPageElements(
 internal suspend fun describePage(
     page: PageSummary,
     pictures: PictureLibrary?,
-    renderer: TypstRenderer?,
 ): MdTypistPageElements {
     val blocks = mutableListOf<MdTypistTextBlock>()
     val formulas = mutableListOf<String>()
@@ -54,7 +50,7 @@ internal suspend fun describePage(
                 }
                 is Outline.Image -> {
                     val bytes = pictures?.bytes(outline.attachmentId)
-                    val png = bytes?.let { rasterizePicture(it, renderer) }
+                    val png = bytes?.let { rasterizePicture(it) }
                     if (png != null) {
                         val name = "image-${imageNames.size + 1}.png"
                         imageNames += name
@@ -131,21 +127,11 @@ private fun blockKind(type: BlockType?): MdTypistBlockKind = when (type) {
     BlockType.Paragraph, null -> MdTypistBlockKind.Paragraph
 }
 
-/** Stored SVG and editable CeTZ diagrams are rasterized; vector code never reaches the source. */
-private suspend fun rasterizePicture(bytes: ByteArray, renderer: TypstRenderer?): ByteArray? {
-    val source = if (renderer != null) {
-        val diagram = runCatching { TypstDiagramSourceCodec.read(bytes.decodeToString()) }.getOrNull()
-        if (diagram != null) {
-            when (val result = renderer.render(diagram)) {
-                is TypstRenderResult.Success -> result.svg.toByteArray()
-                is TypstRenderResult.Failure -> return null
-            }
-        } else bytes
-    } else bytes
-    return decodePictureImage(source)?.use { image ->
+/** Stored pictures, SVG included, are rasterized; vector code never reaches the source. */
+private fun rasterizePicture(bytes: ByteArray): ByteArray? =
+    decodePictureImage(bytes)?.use { image ->
         image.encodeToData(EncodedImageFormat.PNG)?.use { data -> data.bytes }
     }
-}
 
 /** A shape as pixels, using the same painter as the page and the PDF export. */
 private fun rasterShape(shape: Outline.Shape, colors: PdfCanvasColors): ByteArray? {

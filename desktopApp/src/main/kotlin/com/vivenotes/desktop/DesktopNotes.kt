@@ -79,15 +79,13 @@ internal class DesktopNotes(
     /** Scratch space for this profile: where Import ▸ File stages the document it reads. */
     private val cacheDirectory: File = File(System.getProperty("java.io.tmpdir"), "vivenotes-cache"),
 ) {
-    /** Also used by MD-Typist to rasterize editable CeTZ pictures instead of exporting vector code. */
-    val typstRenderer: com.vivenotes.typst.JvmTypstRenderer by lazy { com.vivenotes.typst.JvmTypstRenderer() }
     private val drawMathDelegate = lazy {
         if (aiModels != null && mathRuntime != null) com.vivenotes.ai.DesktopDrawMath(aiModels, mathRuntime.engine, log) else null
     }
     val drawMath: com.vivenotes.ui.ribbon.draw.DrawMath? get() = drawMathDelegate.value
     private val mdTypistConverterDelegate = lazy {
         aiModels?.let { com.vivenotes.ui.ribbon.mdtypist.JvmMdTypistConverter(
-            it, LocalAiHttpClient(), log, DesktopPictures(library.attachments) { null }, typstRenderer) }
+            it, LocalAiHttpClient(), log, DesktopPictures(library.attachments) { null }) }
     }
     val mdTypistConverter: com.vivenotes.ui.ribbon.mdtypist.MdTypistConverter? get() = mdTypistConverterDelegate.value
     private val mdTypistExporterDelegate = lazy { DesktopMdTypistExporter() }
