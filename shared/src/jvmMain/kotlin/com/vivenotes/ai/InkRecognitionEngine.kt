@@ -3,6 +3,8 @@ package com.vivenotes.ai
 import com.vivenotes.localization.Strings
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
+import ai.onnxruntime.OrtLoggingLevel
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import com.vivenotes.diagnostics.DebugLog
@@ -11,12 +13,18 @@ import com.vivenotes.model.ocr.CtcReading
 import com.vivenotes.model.ocr.TextDetection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -24,11 +32,16 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 import java.io.Closeable
+import java.io.File
+import java.io.InputStream
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.util.IdentityHashMap
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 
 data class TextRecognitionResult(val text: String, val confidence: Float)
 data class FormulaRecognitionResult(val latex: String)
@@ -79,6 +92,12 @@ interface InkRecognitionEngine {
  * so a second lane costs one more set of activations, not a second copy of the graph. A formula
  * model holds every lane, because opening it closes the OCR sessions and it is over 100 MB on its
  * own. Preprocessing, detection post-processing, crops and decoding hold no lane.
+ *
+ * **The OCR and layout graphs run on the graphics card once [graphicsCard] has adopted it**: the
+ * WebGPU runtime is installed and the card's self-test found it faster here ([GpuAccelerator]).
+ * The formula models and the CTC reduction stay on the processor. Whatever fails on the card turns
+ * it off for the rest of the run, and the same request runs on the processor, so the card never
+ * fails a reading. The card's graphs close after [cardIdle] unused, since they hold its memory.
  */
 class OnnxInkRecognitionEngine(
     private val models: AiModelStore,
@@ -87,6 +106,12 @@ class OnnxInkRecognitionEngine(
     private val formulaEngine: () -> FormulaEngine = { models.state.value.formulaEngine },
     private val log: DebugLog = DebugLog(),
     private val inferenceThreads: Int = INFERENCE_THREADS,
+    /** The graphics card the OCR and layout graphs may run on; null keeps every graph on the processor. */
+    private val graphicsCard: GpuAccelerator? = null,
+    /** How long the card's graphs stay open unused. */
+    private val cardIdle: Duration = CARD_IDLE,
+    /** Where that wait runs. */
+    cardTimer: CoroutineDispatcher = Dispatchers.Default,
 ) : InkRecognitionEngine, Closeable {
     private val environment by lazy {
         OrtEnvironment.getEnvironment().also {
@@ -116,13 +141,27 @@ class OnnxInkRecognitionEngine(
     /** Callers inside [keepFormulaModelLoaded]. Guarded by [sessions], under which [session] reads it. */
     private var formulaHolds = 0
 
+    /** The sessions open on the graphics card, in use or retired, and the card each is on. Guarded by [sessions]. */
+    private val onCard = IdentityHashMap<OrtSession, GpuDevice>()
+
+    /**
+     * Sessions taken out of use while a lane may still be running them, as a graph moves between the
+     * card and the processor; closed once no lane holds a session. Guarded by [sessions].
+     */
+    private val retired = ArrayList<Pair<ModelKind, OrtSession>>()
+
+    /** Runs the wait after which the card's graphs close. */
+    private val timers = CoroutineScope(SupervisorJob() + cardTimer)
+    private var cardIdleClose: Job? = null
+
     override suspend fun recognizeText(image: Image): TextRecognitionResult =
         withContext(inferenceDispatcher) { readLine(image).reading.let { TextRecognitionResult(it.text, it.confidence) } }
 
     override suspend fun recognizeFormula(image: Image): FormulaRecognitionResult =
         when (val selected = formulaEngine()) {
             FormulaEngine.FormulaNetS -> recognizeWithFormulaNet(image)
-            FormulaEngine.UniMerNetTiny, FormulaEngine.UniMerNetSmall -> recognizeWithUniMerNet(image, selected)
+            FormulaEngine.UniMerNetTiny, FormulaEngine.UniMerNetSmall, FormulaEngine.UniMerNetBase ->
+                recognizeWithUniMerNet(image, selected)
         }
 
     /**
@@ -149,11 +188,7 @@ class OnnxInkRecognitionEngine(
      * shown, rather than the screen that only wanted it ready.
      */
     private suspend fun loadFormulaModel() {
-        val kinds = when (formulaEngine()) {
-            FormulaEngine.FormulaNetS -> listOf(ModelKind.Formula)
-            FormulaEngine.UniMerNetTiny -> listOf(ModelKind.UniMerNetEncoder, ModelKind.UniMerNetDecoder)
-            FormulaEngine.UniMerNetSmall -> listOf(ModelKind.UniMerNetSmallEncoder, ModelKind.UniMerNetSmallDecoder)
-        }
+        val kinds = ModelKind.formulaGraphs(formulaEngine())
         try {
             withContext(inferenceDispatcher) { everyLane { kinds.forEach { session(it) } } }
         } catch (e: CancellationException) {
@@ -208,12 +243,9 @@ class OnnxInkRecognitionEngine(
      * zero for the first step. Keys are half as wide as values in this decoder.
      */
     private fun decodeUniMerNet(pixels: FloatArray, selected: FormulaEngine): List<Long> {
-        val encoder = session(
-            if (selected == FormulaEngine.UniMerNetSmall) ModelKind.UniMerNetSmallEncoder else ModelKind.UniMerNetEncoder,
-        )
-        val decoder = session(
-            if (selected == FormulaEngine.UniMerNetSmall) ModelKind.UniMerNetSmallDecoder else ModelKind.UniMerNetDecoder,
-        )
+        val (encoderKind, decoderKind) = ModelKind.formulaGraphs(selected)
+        val encoder = session(encoderKind)
+        val decoder = session(decoderKind)
         val ids = ArrayList<Long>()
         OnnxTensor.createTensor(
             environment,
@@ -278,36 +310,18 @@ class OnnxInkRecognitionEngine(
      */
     override suspend fun recognizeImageText(image: Image): ImageTextResult =
         withContext(inferenceDispatcher) {
-            val input = preprocessDetection(image, channelOrder = DetectionChannelOrder.Bgr)
-            val probability = inLane {
-                val detector = session(ModelKind.Detect)
-                OnnxTensor.createTensor(
-                    environment,
-                    FloatBuffer.wrap(input.values),
-                    longArrayOf(1, 3, input.height.toLong(), input.width.toLong()),
-                ).use { tensor ->
-                    detector.run(mapOf(detector.inputNames.first() to tensor)).use { output ->
-                        ownedFloatArray((output[0] as OnnxTensor).floatBuffer, input.width * input.height)
-                    }
-                }
-            }
-            val quads = ppOcrV6SmallQuads(probability, input.width, input.height)
+            val quads = detectQuads(image)
             if (quads.isEmpty()) return@withContext ImageTextResult.Empty
 
-            // Detection ran on the aligned, side-limited copy; the crops come out of the picture at
-            // the size it actually is, which is where the resolution the recognizer needs is.
-            val scaleX = image.width.toFloat() / input.width
-            val scaleY = image.height.toFloat() / input.height
             // Bounds the strips alive at once: a picture with two hundred lines would otherwise crop
             // all two hundred before the first reached the graph.
             val inFlight = Semaphore(parallelism * 2)
             val lines = coroutineScope {
-                quads.map { detected ->
+                quads.map { quad ->
                     async {
                         inFlight.withPermit {
                             // A cancelled pass has to stop between lines rather than after the last.
                             ensureActive()
-                            val quad = detected.scaled(scaleX, scaleY)
                             val strip = cropQuad(image, quad) ?: return@withPermit null
                             val line = try {
                                 readLine(strip)
@@ -335,12 +349,109 @@ class OnnxInkRecognitionEngine(
             )
         }
 
+    /**
+     * The detector's lines in [image], in its own pixels and in no particular order.
+     *
+     * Detection runs on the aligned, side-limited copy; the quads are scaled back to the picture at
+     * the size it actually is, which is where the resolution the recognizer needs is.
+     */
+    private suspend fun detectQuads(image: Image): List<TextDetection.Quad> {
+        val input = preprocessDetection(image, channelOrder = DetectionChannelOrder.Bgr)
+        val probability = inLane {
+            val detector = session(ModelKind.Detect)
+            OnnxTensor.createTensor(
+                environment,
+                FloatBuffer.wrap(input.values),
+                longArrayOf(1, 3, input.height.toLong(), input.width.toLong()),
+            ).use { tensor ->
+                run(ModelKind.Detect, detector, mapOf(detector.inputNames.first() to tensor)).use { output ->
+                    ownedFloatArray((output[0] as OnnxTensor).floatBuffer, input.width * input.height)
+                }
+            }
+        }
+        val scaleX = image.width.toFloat() / input.width
+        val scaleY = image.height.toFloat() / input.height
+        return ppOcrV6SmallQuads(probability, input.width, input.height).map { it.scaled(scaleX, scaleY) }
+    }
+
+    /** Convert to text's lines: every one the detector finds in [image], in its pixels. */
+    suspend fun detectTextLines(image: Image): List<TextDetection.Quad> =
+        withContext(inferenceDispatcher) { detectQuads(image) }
+
+    /**
+     * [quads] of [image] read side by side in the lanes, each with its trimmed text, confidence and
+     * character edges; null where no strip could be cut. Nothing is filtered: a formula reads as
+     * nonsense with low confidence, and that nonsense is what tells it from words. [onRead] runs once
+     * per quad, on whichever thread read it.
+     */
+    suspend fun readTextLines(
+        image: Image,
+        quads: List<TextDetection.Quad>,
+        onRead: () -> Unit = {},
+    ): List<com.vivenotes.picturereading.LineText?> = withContext(inferenceDispatcher) {
+        val inFlight = Semaphore(parallelism * 2)
+        coroutineScope {
+            quads.map { quad ->
+                async {
+                    inFlight.withPermit {
+                        ensureActive()
+                        val strip = cropQuad(image, quad)
+                        if (strip == null) {
+                            onRead()
+                            return@withPermit null
+                        }
+                        val line = try {
+                            readLine(strip)
+                        } finally {
+                            strip.close()
+                        }
+                        onRead()
+                        val reading = line.reading
+                        com.vivenotes.picturereading.LineText(reading.text.trim(), reading.confidence,
+                            reading.edges(line.columnShare, line.lineShare))
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    /**
+     * PP-DocLayoutV3's rows for [image] — class, score, box in [image]'s pixels and reading rank for
+     * each of its 300 queries — or null when the layout model is not installed.
+     *
+     * The graph is the official export with its post-processing inside: it takes the 800-square RGB
+     * picture scaled to [0, 1] with no mean or deviation, the size it was given, and the scale back
+     * to the source, and returns boxes already in source pixels.
+     */
+    suspend fun detectLayout(image: Image): List<com.vivenotes.picturereading.LayoutDetection>? =
+        withContext(inferenceDispatcher) {
+            models.installedPictureLayoutFile() ?: return@withContext null
+            val pixels = preprocessLayout(image)
+            inLane {
+                val session = session(ModelKind.Layout)
+                OnnxTensor.createTensor(environment, FloatBuffer.wrap(floatArrayOf(LAYOUT_SIZE.toFloat(), LAYOUT_SIZE.toFloat())),
+                    longArrayOf(1, 2)).use { shape ->
+                    OnnxTensor.createTensor(environment, FloatBuffer.wrap(pixels),
+                        longArrayOf(1, 3, LAYOUT_SIZE.toLong(), LAYOUT_SIZE.toLong())).use { picture ->
+                        OnnxTensor.createTensor(environment, FloatBuffer.wrap(floatArrayOf(LAYOUT_SIZE.toFloat() / image.height,
+                            LAYOUT_SIZE.toFloat() / image.width)), longArrayOf(1, 2)).use { scale ->
+                            run(ModelKind.Layout, session, mapOf(LAYOUT_SHAPE to shape, LAYOUT_IMAGE to picture, LAYOUT_SCALE to scale)).use { output ->
+                                decodeLayoutRows((output[0] as OnnxTensor).floatBuffer)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
     override fun close() {
         synchronized(sessions) {
             if (closed) return
             closed = true
+            cardIdleClose?.cancel()
             if (activeSessionUses == 0) closeSessions()
         }
+        timers.cancel()
     }
 
     /** Called under [sessions], after the final native use has released its output tensors. */
@@ -356,10 +467,12 @@ class OnnxInkRecognitionEngine(
             }
         }
         release { closeTextDecoder() }
+        release { closeRetired() }
         resident.forEach { (kind, session) -> release {
             session.close()
             log.event("ai") { "closed ${kind.name} session" }
         } }
+        onCard.clear()
         failure?.let { throw it }
     }
 
@@ -377,7 +490,14 @@ class OnnxInkRecognitionEngine(
         } finally {
             synchronized(sessions) {
                 activeSessionUses--
-                if (closed && activeSessionUses == 0) closeSessions()
+                if (activeSessionUses == 0) {
+                    if (closed) {
+                        closeSessions()
+                    } else {
+                        closeRetired()
+                        closeCardWhenIdle()
+                    }
+                }
             }
         }
     }
@@ -394,7 +514,7 @@ class OnnxInkRecognitionEngine(
                 FloatBuffer.wrap(input.values),
                 longArrayOf(1, 3, TEXT_HEIGHT.toLong(), input.width.toLong()),
             ).use { tensor ->
-                session.run(mapOf(session.inputNames.first() to tensor)).use { output ->
+                run(ModelKind.Text, session, mapOf(session.inputNames.first() to tensor)).use { output ->
                     val logits = output[0] as OnnxTensor
                     LineReading(textDecoder.decodeReading(logits, textCharacters),
                         input.width.toFloat() / logits.info.shape[1].coerceAtLeast(1) / input.contentWidth,
@@ -445,6 +565,13 @@ class OnnxInkRecognitionEngine(
      * text can be read without costing the next formula its model. The two formula models still
      * close each other. Applied on every use, not only on opening, so a model the hold kept open is
      * closed by the first OCR line after the hold ends.
+     *
+     * **A graph on the graphics card is not evicted.** It holds the card's memory rather than the
+     * processor's, and reopening it compiles its shaders again, so it stays until [cardIdle] passes
+     * unused, the card fails or is deleted, or the engine closes. Whether an OCR graph belongs on the
+     * card is asked on every use, so one opened on the processor before the card's self-test had
+     * finished moves to the card, and one on a card turned off or deleted moves back. The move
+     * retires the old session, which closes once no lane is running it.
      */
     private fun session(kind: ModelKind): OrtSession = synchronized(sessions) {
         check(!closed) { "Recognition engine is closed" }
@@ -453,51 +580,148 @@ class OnnxInkRecognitionEngine(
             sessions.remove(resident)?.close()
             log.event("ai") { "closed ${resident.name} session" }
         }
-        sessions[kind] ?: open(kind)
+        val card = if (kind.family == ModelFamily.Ocr) graphicsCard?.device() else null
+        val resident = sessions[kind]
+        if (resident != null && (resident in onCard) == (card != null)) return@synchronized resident
+        if (resident != null) retire(kind)
+        open(kind, card)
     }
 
     /** Whether using a [kind] graph closes an open [resident] one — the rule on [session]. */
     private fun closes(kind: ModelKind, resident: ModelKind): Boolean {
         if (kind.family == resident.family) return false
+        if (sessions[resident]?.let(onCard::containsKey) == true) return false
         val ocrAndFormula = kind.family == ModelFamily.Ocr || resident.family == ModelFamily.Ocr
         return !(ocrAndFormula && formulaHolds > 0)
     }
 
-    private fun open(kind: ModelKind): OrtSession {
-        // Only reached on the inference worker, under session admission and the sessions lock.
-        val environment = environment
-        val opened = OrtSession.SessionOptions().use { options ->
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            options.setIntraOpNumThreads(inferenceThreads.coerceAtLeast(1))
-            when (kind) {
-                ModelKind.Text -> {
-                    val bytes = models.openTextModel().use { input -> input.readBytes() }
-                    environment.createSession(bytes, options)
+    /**
+     * Opens [kind]'s graph on [card], or on the processor. A graph the card cannot open turns the card
+     * off for the rest of the run, and opens on the processor instead.
+     */
+    private fun open(kind: ModelKind, card: GpuDevice?): OrtSession {
+        // Only reached on the inference worker, under session admission and the sessions lock. The
+        // model is found first: one that is not installed is no failure of the card's.
+        val graph = graph(kind)
+        if (card != null) {
+            try {
+                return graph(card).also { opened ->
+                    sessions[kind] = opened
+                    onCard[opened] = card
+                    log.event("ai") { "opened ${kind.name} session on ${card.name ?: "graphics card adapter ${card.adapter}"}" }
                 }
-                ModelKind.Detect -> {
-                    val bytes = models.openDetectionModel().use { input -> input.readBytes() }
-                    environment.createSession(bytes, options)
-                }
-                ModelKind.Formula -> {
-                    val file = models.installedFormulaFiles()?.model
-                        ?: error(Strings.pp_formulanet_s_is_not_installed)
-                    environment.createSession(file.absolutePath, options)
-                }
-                ModelKind.UniMerNetEncoder, ModelKind.UniMerNetDecoder,
-                ModelKind.UniMerNetSmallEncoder, ModelKind.UniMerNetSmallDecoder -> {
-                    val selected = if (kind.family == ModelFamily.UniMerNetSmall) FormulaEngine.UniMerNetSmall
-                        else FormulaEngine.UniMerNetTiny
-                    val files = models.installedUniMerNetFiles(selected)
-                        ?: error(Strings.value_is_not_installed(selected.displayName))
-                    val file = if (kind == ModelKind.UniMerNetEncoder || kind == ModelKind.UniMerNetSmallEncoder)
-                        files.encoder else files.decoder
-                    environment.createSession(file.absolutePath, options)
-                }
+            } catch (failure: Exception) {
+                leaveCard("${kind.name} session", failure)
             }
         }
-        sessions[kind] = opened
-        log.event("ai") { "opened ${kind.name} session" }
-        return opened
+        return graph(null).also { opened ->
+            sessions[kind] = opened
+            log.event("ai") { "opened ${kind.name} session" }
+        }
+    }
+
+    /** [kind]'s model, read now, as something that opens it on a card or, given none, on the processor. */
+    private fun graph(kind: ModelKind): (GpuDevice?) -> OrtSession {
+        val environment = environment
+        fun bytes(model: InputStream): (OrtSession.SessionOptions) -> OrtSession =
+            model.use { input -> input.readBytes() }.let { bytes -> { options -> environment.createSession(bytes, options) } }
+        fun file(model: File): (OrtSession.SessionOptions) -> OrtSession =
+            { options -> environment.createSession(model.absolutePath, options) }
+        val create = when (kind) {
+            ModelKind.Text -> bytes(models.openTextModel())
+            ModelKind.Detect -> bytes(models.openDetectionModel())
+            ModelKind.Layout -> file(models.installedPictureLayoutFile() ?: error(Strings.value_is_not_installed(Strings.pp_doclayoutv3)))
+            ModelKind.Formula -> file(models.installedFormulaFiles()?.model ?: error(Strings.pp_formulanet_s_is_not_installed))
+            ModelKind.UniMerNetEncoder, ModelKind.UniMerNetDecoder,
+            ModelKind.UniMerNetSmallEncoder, ModelKind.UniMerNetSmallDecoder,
+            ModelKind.UniMerNetBaseEncoder, ModelKind.UniMerNetBaseDecoder -> {
+                val selected = checkNotNull(kind.family.formula)
+                val files = models.installedUniMerNetFiles(selected)
+                    ?: error(Strings.value_is_not_installed(selected.displayName))
+                file(if (kind.encoder) files.encoder else files.decoder)
+            }
+        }
+        return { card ->
+            OrtSession.SessionOptions().use { options ->
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // On the card too: the nodes it cannot run stay on the processor.
+                options.setIntraOpNumThreads(inferenceThreads.coerceAtLeast(1))
+                if (card != null) {
+                    // What ONNX Runtime warns of there is the shape work it keeps on the processor on purpose.
+                    options.setSessionLogLevel(OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR)
+                    card.addTo(options)
+                }
+                create(options)
+            }
+        }
+    }
+
+    /**
+     * [session]'s run of [feed], for [kind]. A run that fails on the graphics card turns the card off
+     * for the rest of the run, and the same [feed] runs again on the processor.
+     */
+    private fun run(kind: ModelKind, session: OrtSession, feed: Map<String, OnnxTensor>): OrtSession.Result =
+        try {
+            session.run(feed)
+        } catch (failure: OrtException) {
+            val onTheCard = synchronized(sessions) {
+                (session in onCard).also { onTheCard -> if (onTheCard) leaveCard("${kind.name} run", failure) }
+            }
+            if (!onTheCard) throw failure
+            session(kind).run(feed)
+        }
+
+    /**
+     * [what] failed on the graphics card: the card is off for the rest of the run, and every graph on
+     * it is retired, to open again on the processor. Under [sessions].
+     */
+    private fun leaveCard(what: String, failure: Exception) {
+        graphicsCard?.fail(what, failure)
+        sessions.filterValues { it in onCard }.keys.forEach(::retire)
+    }
+
+    /** Takes [kind]'s session out of use; it closes once no lane is running it. Under [sessions]. */
+    private fun retire(kind: ModelKind) {
+        val session = sessions.remove(kind) ?: return
+        if (kind == ModelKind.Text) closeTextDecoder()
+        retired += kind to session
+        if (activeSessionUses == 0) closeRetired()
+    }
+
+    /** Closes the retired sessions, when no lane is running any. Under [sessions]. */
+    private fun closeRetired() {
+        if (retired.isEmpty()) return
+        val closing = retired.toList()
+        retired.clear()
+        closing.forEach { (kind, session) ->
+            onCard.remove(session)
+            try {
+                session.close()
+                log.event("ai") { "closed ${kind.name} session" }
+            } catch (failure: OrtException) {
+                log.failure("ai", "close ${kind.name} session", failure)
+            }
+        }
+    }
+
+    /**
+     * Starts the wait after which the card's graphs close, if any is open. Called whenever the last
+     * lane leaves, so the wait counts from the last use. Under [sessions].
+     */
+    private fun closeCardWhenIdle() {
+        cardIdleClose?.cancel()
+        if (onCard.isEmpty()) return
+        cardIdleClose = timers.launch {
+            delay(cardIdle)
+            synchronized(sessions) {
+                // A lane that came back starts the wait again when it leaves.
+                if (closed || activeSessionUses > 0) return@launch
+                val idle = sessions.filterValues { it in onCard }.keys
+                if (idle.isEmpty()) return@launch
+                log.event("ai") { "graphics card unused for ${cardIdle.inWholeMinutes} minutes" }
+                idle.forEach(::retire)
+            }
+        }
     }
 
     /**
@@ -512,23 +736,44 @@ class OnnxInkRecognitionEngine(
         }
     }
 
-    /** The graphs that stay resident together — see [session]. */
-    private enum class ModelFamily { Ocr, FormulaNet, UniMerNetTiny, UniMerNetSmall }
+    /** The graphs that stay resident together — see [session] — and the formula model they are, if any. */
+    private enum class ModelFamily(val formula: FormulaEngine?) {
+        Ocr(null),
+        FormulaNet(FormulaEngine.FormulaNetS),
+        UniMerNetTiny(FormulaEngine.UniMerNetTiny),
+        UniMerNetSmall(FormulaEngine.UniMerNetSmall),
+        UniMerNetBase(FormulaEngine.UniMerNetBase),
+    }
 
-    private enum class ModelKind(val family: ModelFamily) {
+    /** One graph. A UniMERNet variant is two, and [encoder] says which of its pair this is. */
+    private enum class ModelKind(val family: ModelFamily, val encoder: Boolean = false) {
         Text(ModelFamily.Ocr),
         Detect(ModelFamily.Ocr),
+        /** Picture layout rides with the OCR graphs: a picture is laid out, then its lines are read. */
+        Layout(ModelFamily.Ocr),
         Formula(ModelFamily.FormulaNet),
-        UniMerNetEncoder(ModelFamily.UniMerNetTiny),
+        UniMerNetEncoder(ModelFamily.UniMerNetTiny, encoder = true),
         UniMerNetDecoder(ModelFamily.UniMerNetTiny),
-        UniMerNetSmallEncoder(ModelFamily.UniMerNetSmall),
+        UniMerNetSmallEncoder(ModelFamily.UniMerNetSmall, encoder = true),
         UniMerNetSmallDecoder(ModelFamily.UniMerNetSmall),
+        UniMerNetBaseEncoder(ModelFamily.UniMerNetBase, encoder = true),
+        UniMerNetBaseDecoder(ModelFamily.UniMerNetBase);
+
+        companion object {
+            /** [engine]'s graphs, a UniMERNet variant's encoder first. */
+            fun formulaGraphs(engine: FormulaEngine): List<ModelKind> =
+                entries.filter { it.family.formula == engine }.sortedByDescending { it.encoder }
+        }
     }
 
     companion object {
         private const val TEXT_HEIGHT = 48
         private const val FORMULA_SIZE = 384
-        private const val INFERENCE_THREADS = 4
+        /** Threads one `run` spreads over on the processor; the graphics card's self-test times the processor at this. */
+        internal const val INFERENCE_THREADS = 4
+
+        /** How long the graphics card's graphs stay open unused: as long as PaddleOCR-VL's server runs idle. */
+        val CARD_IDLE: Duration = 10.minutes
         private const val MAX_INFERENCE_LANES = 2
 
         /** The names the Android repository's `export_unimernet.py` gives the graphs' tensors. */
@@ -537,6 +782,11 @@ class OnnxInkRecognitionEngine(
         private const val UNIMERNET_MEMORY = "memory"
         private const val UNIMERNET_PAST_KEYS = "past_keys"
         private const val UNIMERNET_PAST_VALUES = "past_values"
+
+        /** The official PP-DocLayoutV3 export's input names. */
+        private const val LAYOUT_SHAPE = "im_shape"
+        private const val LAYOUT_IMAGE = "image"
+        private const val LAYOUT_SCALE = "scale_factor"
 
         /** `<s>` starts a formula and `</s>` ends it, in the tokenizer FormulaNet shares. */
         private const val UNIMERNET_START_TOKEN = 0L

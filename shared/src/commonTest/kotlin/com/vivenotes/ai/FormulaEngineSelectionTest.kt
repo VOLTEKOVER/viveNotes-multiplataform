@@ -117,6 +117,55 @@ class FormulaEngineSelectionTest {
         assertEquals(tiny, formulaEngineInUse(chosen = uniMerNet, installed = setOf(tiny, formulaNet)))
     }
 
+    /**
+     * Base read 44 of 88 on the handwriting corpus, below every other model, so downloading it next
+     * to another changes nothing until Use is pressed on it.
+     */
+    @Test
+    fun baseReadsOnlyWhenChosenOrAlone() {
+        val tiny = FormulaEngine.UniMerNetTiny
+        val base = FormulaEngine.UniMerNetBase
+        assertEquals(base, FormulaEngine.entries.last())
+        assertEquals(base, formulaEngineInUse(chosen = null, installed = setOf(base)))
+        assertEquals(uniMerNet, formulaEngineInUse(chosen = null, installed = setOf(base, uniMerNet)))
+        assertEquals(tiny, formulaEngineInUse(chosen = null, installed = setOf(base, tiny)))
+        assertEquals(formulaNet, formulaEngineInUse(chosen = null, installed = setOf(base, formulaNet)))
+        assertEquals(base, formulaEngineInUse(chosen = base, installed = setOf(base, uniMerNet, tiny, formulaNet)))
+        // Chosen and then deleted, it hands math back to the best one left.
+        assertEquals(uniMerNet, formulaEngineInUse(chosen = base, installed = setOf(uniMerNet, formulaNet)))
+        assertEquals(uniMerNet, formulaEngineAfterDelete(base, base, setOf(uniMerNet, formulaNet)))
+        // Deleting Small with Base left hands math to Base rather than to nothing.
+        assertEquals(base, formulaEngineAfterDelete(uniMerNet, uniMerNet, setOf(base)))
+    }
+
+    /** Base is never the model a launch fetches unasked, and having it does not stop that fetch. */
+    @Test
+    fun baseIsNeverFetchedUnasked() {
+        val base = FormulaEngine.UniMerNetBase
+        assertEquals(uniMerNet, formulaEngineToFetch(installed = setOf(base), deleted = emptySet()))
+        assertEquals(uniMerNet, formulaEngineToFetch(installed = emptySet(), deleted = setOf(base)))
+        assertNull(formulaEngineToFetch(installed = setOf(base), deleted = setOf(uniMerNet)))
+    }
+
+    @Test
+    fun baseHasItsOwnInstallStateAndReadsAtUniMerNetsStem() {
+        val base = FormulaEngine.UniMerNetBase
+        val state = AiModelsState(
+            formulaLatex = AiModelInstallState.NotInstalled,
+            uniMerNet = AiModelInstallState.NotInstalled,
+            uniMerNetSmall = AiModelInstallState.Installed,
+            uniMerNetBase = AiModelInstallState.NotInstalled,
+            formulaEngine = base,
+        )
+        assertEquals(false, state.formulaReady)
+        val installed = state.withFormula(base, AiModelInstallState.Installed)
+        assertEquals(AiModelInstallState.Installed, installed.uniMerNetBase)
+        assertEquals(AiModelInstallState.Installed, installed.formula(base))
+        assertEquals(true, installed.formulaReady)
+        assertEquals(setOf(uniMerNet, base), installed.installedFormulaEngines)
+        assertEquals(uniMerNet.stemPx, base.stemPx)
+    }
+
     @Test
     fun tinyStillUsesTheOriginalFallbackAndDeleteRulesWhenSmallIsAbsent() {
         val tiny = FormulaEngine.UniMerNetTiny
@@ -124,5 +173,17 @@ class FormulaEngineSelectionTest {
         assertEquals(formulaNet, formulaEngineAfterDelete(tiny, tiny, setOf(formulaNet)))
         assertEquals(uniMerNet, formulaEngineToFetch(installed = setOf(tiny), deleted = setOf(formulaNet)))
         assertEquals(null, formulaEngineToFetch(installed = setOf(tiny), deleted = setOf(uniMerNet)))
+    }
+
+    /** A choice accepted before its model installs waits, and the install hands it recognition. */
+    @Test
+    fun anAcceptedModelTakesOverWhenItInstalls() {
+        val small = FormulaEngine.UniMerNetSmall
+        val tiny = FormulaEngine.UniMerNetTiny
+        assertEquals(tiny, formulaEngineInUse(chosen = small, installed = setOf(tiny)))
+        assertEquals(small, formulaEngineInUse(chosen = small, installed = setOf(tiny, small)))
+        // Accepting Tiny where Small is installed keeps Small reading until Tiny arrives.
+        assertEquals(small, formulaEngineInUse(chosen = tiny, installed = setOf(small)))
+        assertEquals(tiny, formulaEngineInUse(chosen = tiny, installed = setOf(small, tiny)))
     }
 }

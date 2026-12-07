@@ -1,8 +1,9 @@
 # On-device recognition and math artifacts
 
 viveNotes includes or downloads the following machine-learning artifacts for offline recognition.
-The desktop bundles PP-OCRv6 Small for text and downloads formula models. Legacy PP-OCRv5 assets
-are retained only in Android compatibility test resources and are not shipped in the app.
+The desktop bundles PP-OCRv6 Small for text and downloads formula models and, when asked, a picture
+layout model. Legacy PP-OCRv5 assets are retained only in Android compatibility test resources and
+are not shipped in the app.
 
 ## PP-OCRv6 Small
 
@@ -69,6 +70,23 @@ are retained only in Android compatibility test resources and are not shipped in
 - Downloaded tokenizer SHA-256:
   `02c318d9cfa95bf323371762b8f838a82709530274d36dba6eca880f0add6cc4`
 
+## UniMERNet Base
+
+- Downloaded only when the user asks (Settings → Models)
+- Upstream model: <https://huggingface.co/wanderkid/unimernet_base>
+- Source revision: `af898d48ebb1765cd3511d88f5d5f7c92279c731`
+- Upstream project: <https://github.com/opendatalab/UniMERNet>
+- License: Apache License 2.0
+- ONNX conversion and INT8 MatMul/Gather weight quantization: `simulations/formula-models/unimernet`
+  in the viveNotes Android repository
+- ONNX and tokenizer download:
+  <https://github.com/AquilaIgnis/viveNotes/releases/tag/models-unimernet-base-v1>
+- Downloaded encoder SHA-256:
+  `fdef71244c267e49e358d8c82ac417ffa8ec0ef39c897454a7fd867232c3edb4`
+- Downloaded decoder SHA-256:
+  `9acc9f8fa8856bd9de6835c32b93983ac29bd2603f23eac182661f452ba5e218`
+- Tokenizer: UniMERNet Small's, byte-identical (same SHA-256 as above)
+
 ## PP-FormulaNet-S
 
 - Upstream model: <https://huggingface.co/PaddlePaddle/PP-FormulaNet-S>
@@ -82,11 +100,72 @@ are retained only in Android compatibility test resources and are not shipped in
 - Downloaded tokenizer SHA-256:
   `2811d82701ec97c192fa256aa2b4516929373870ae660326cc5b1dc879b95ff2`
 
+## PP-DocLayoutV3
+
+- Convert to text's layout model, downloaded only when the user asks (Settings → Models, or the
+  first conversion)
+- Upstream project: <https://github.com/PaddlePaddle/PaddleOCR> (layout module of PaddleOCR-VL-1.5)
+- Upstream model: <https://huggingface.co/PaddlePaddle/PP-DocLayoutV3>
+- ONNX download, PaddlePaddle's own export:
+  <https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_onnx>, revision
+  `46bbdf188bb0a772c08aed74882ce7e51a8f1ea6`
+- License: Apache License 2.0, Copyright PaddlePaddle Authors
+- Downloaded graph `pp-doclayoutv3.onnx`, 130,502,049 bytes, SHA-256:
+  `45bf71750b00739a41fc209f132eb104a4d6b5bb29483c9078164d8b87cf28ba`
+
+## PaddleOCR-VL-1.6
+
+- Convert to text's reader on the graphics card, downloaded only when the user asks (Settings →
+  Models → Multimodal), together with the llama.cpp runtime below
+- Upstream project: <https://github.com/PaddlePaddle/PaddleOCR>
+- Upstream model: <https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6>
+- GGUF download, PaddlePaddle's own: <https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF>,
+  revision `511b09642bb324401f15f97cc23bc67e8f0a291d`
+- License: Apache License 2.0, Copyright PaddlePaddle Authors
+- Downloaded language model `PaddleOCR-VL-1.6-GGUF.gguf`, 935,769,056 bytes, SHA-256:
+  `f3ae46ec885050acf4b3d31944431e1fd90d50664fb09126af4a3c050ba14ee8`
+- Downloaded vision projector `PaddleOCR-VL-1.6-GGUF-mmproj.gguf`, 881,770,560 bytes, SHA-256:
+  `204d757d7610d9b3faab10d506d69e5b244e32bf765e2bab2d0167e65e0a058a`
+
+## llama.cpp
+
+- The runtime PaddleOCR-VL runs on: llama.cpp's own release build `b12823` with the Vulkan backend,
+  downloaded with PaddleOCR-VL and started by the app on a loopback port while pictures are read
+- Project: <https://github.com/ggml-org/llama.cpp>
+- Linux download `llama-b12823-bin-ubuntu-vulkan-x64.tar.gz`, 37,325,308 bytes, SHA-256:
+  `760732581b5034f459810c582f7271cb931c392f34f46b237697d11369a117a7`
+- Windows download `llama-b12823-bin-win-vulkan-x64.zip`, 39,353,699 bytes, SHA-256:
+  `57f0d96e28222142112cd47e49b6c3519b0df692caa837e2f7239456f1781110`
+- License: MIT License, Copyright (c) 2023-2026 The ggml authors. The archive carries the full text
+  in its `LICENSE` file.
+
 ## ONNX Runtime
 
 - Project: <https://github.com/microsoft/onnxruntime>
-- Desktop package: `com.microsoft.onnxruntime:onnxruntime:1.27.0`
+- Desktop package: `com.microsoft.onnxruntime:onnxruntime:1.32.0`
 - License: MIT
+
+## ONNX Runtime WebGPU execution provider
+
+- The runtime that lets the ONNX models run on the graphics card, downloaded only when the user
+  asks for it and loaded by ONNX Runtime as a plugin
+- Package: `onnxruntime-ep-webgpu` 0.6.0, Microsoft's build as published on PyPI:
+  <https://pypi.org/project/onnxruntime-ep-webgpu/0.6.0/>
+- Linux x86-64 download `onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl`,
+  7,244,584 bytes, SHA-256:
+  `791d991f2779ae23cdd273d4689413e798080cfa4b736012ec53da8cd14a7c79`
+- Linux ARM64 download `onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_aarch64.whl`,
+  6,404,194 bytes, SHA-256:
+  `974d8d2cdc280bdb962ef19a306e5bd98ed17bfdfd40c8f540010fb48283740a`
+- Windows x64 download `onnxruntime_ep_webgpu-0.6.0-py3-none-win_amd64.whl`, 18,122,790 bytes,
+  SHA-256: `00853e242f74f4b9072e1620bce9222547c2f988265eb674b5749680c8d62fb9`
+- License: MIT License, Copyright (c) Microsoft Corporation. The package carries the full text in
+  `onnxruntime_ep_webgpu-0.6.0.dist-info/licenses/LICENSE`, and ONNX Runtime's third-party notices,
+  Dawn's among them, in `ThirdPartyNotices.txt` beside it.
+- The Windows package also carries Microsoft's build of the DirectX Shader Compiler,
+  `dxcompiler.dll` 1.8.2502.8 (<https://github.com/microsoft/DirectXShaderCompiler>, University of
+  Illinois/NCSA Open Source License). It carries a preview of the Direct3D 12 Agility SDK in
+  `D3D12/` as well, which the app deletes as it unpacks the package, so it is never installed.
 
 ## Math engine
 

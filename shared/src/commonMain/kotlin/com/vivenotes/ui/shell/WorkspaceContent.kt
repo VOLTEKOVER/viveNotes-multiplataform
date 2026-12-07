@@ -137,6 +137,8 @@ internal fun WorkspaceContent(
     mdTypistExporter: MdTypistExporter? = null,
     mdTypistAiSettings: LocalAiSettings = LocalAiSettings(),
     onMdTypistAiSettingsChange: (LocalAiSettings) -> Unit = {},
+    /** Convert to text's reader; without it the picture toolkit offers no conversion. */
+    pictureReader: com.vivenotes.picturereading.PictureReader?,
     developmentBuild: Boolean,
     debugLog: DebugLog,
     search: ContentSearchService?,
@@ -144,6 +146,8 @@ internal fun WorkspaceContent(
     shortcutKeys: ShortcutKeys,
     /** Whether a text field has the keyboard, which is when a letter is a letter and not a shortcut. */
     textInput: TextInputSessions,
+    /** Whether the first launch's setup is running in the background, which the top bar shows. */
+    firstLaunchRunning: Boolean = false,
 ) {
     val canvasOrigin = remember { CanvasOrigin() }
     val keyboardPaste = remember { CanvasKeyboardPaste() }
@@ -151,6 +155,7 @@ internal fun WorkspaceContent(
     val placement = remember { CanvasPlacement() }
     val mdTypistDraft = remember { MdTypistDraft(mdTypistAiSettings, onMdTypistAiSettingsChange) }
     val importRequests = remember { com.vivenotes.ui.ribbon.file.ImportFileRequests() }
+    val textFromImage = remember { com.vivenotes.ui.ribbon.file.TextFromImageRequests() }
     val importScope = rememberCoroutineScope()
     var openPane by remember { mutableStateOf<DockedPane?>(null) }
     var searchQuery by remember { mutableStateOf("") }
@@ -191,6 +196,7 @@ internal fun WorkspaceContent(
     var linkEditor by remember { mutableStateOf<LinkEditorRequest?>(null) }
     var pictureDialog by remember { mutableStateOf<PictureDialog?>(null) }
     var confirmResetShortcuts by remember { mutableStateOf(false) }
+    var bestModelReport by remember { mutableStateOf<com.vivenotes.ai.HardwareReport?>(null) }
     val currentView by rememberUpdatedState(view)
     val currentThemePreference by rememberUpdatedState(themePreference)
     val currentOnViewChange by rememberUpdatedState(onViewChange)
@@ -249,6 +255,18 @@ internal fun WorkspaceContent(
             withFrameNanos { }
             editorFocusRequest++
         }
+    }
+    val conversionScope = rememberCoroutineScope()
+    val currentOnStateChange by rememberUpdatedState(onStateChange)
+    val pictureConversions = remember(pictureReader, pictures, aiModels, placement, conversionScope) {
+        if (pictureReader == null || pictures == null) null
+        else com.vivenotes.ui.ribbon.PictureConversions(pictureReader, pictures, aiModels, placement,
+            conversionScope, { currentState }, { currentOnStateChange(it) }, debugLog)
+    }
+    val runningConversion = pictureConversions?.running?.collectAsState()?.value
+    val pictureConversionActions = pictureConversions?.let { conversions ->
+        com.vivenotes.ui.ribbon.PictureConversionActions(runningConversion != null, runningConversion?.pictureId,
+            conversions::convert, conversions::stop)
     }
     val currentBindings by rememberUpdatedState(bindings)
     val currentPenButtons by rememberUpdatedState(input.penButtons)
@@ -333,6 +351,7 @@ internal fun WorkspaceContent(
                     openPane = DockedPane.Math
                     debugLog.event("math") { "equation opened in pane" }
                 },
+                pictureConversion = pictureConversionActions,
             )
         }
     }
@@ -428,6 +447,7 @@ internal fun WorkspaceContent(
                 onOpenAccount = onOpenAccount,
                 searchAvailable = search != null,
                 onSearch = { fileActions?.closePane(); togglePane(DockedPane.Search) },
+                firstLaunchRunning = firstLaunchRunning,
             )
             // Each tab's buttons, and what they do, live in that tab's package under `ui/ribbon`.
             WorkspaceRibbon(
@@ -437,6 +457,11 @@ internal fun WorkspaceContent(
                 onNotebookConfirmation = { notebookConfirmation = it },
                 onExportPdf = onExportPdf,
                 onImportFile = { fileActions?.fileImporter?.let { importRequests.choose(it, importScope, debugLog) } },
+                onImportTextFromImage = pictureConversions?.let { conversions ->
+                    pictures?.let { library -> { textFromImage.choose(library, conversions, importScope, debugLog) } }
+                },
+                textFromImageAvailable = state.selectedPage?.editable == true && runningConversion == null &&
+                    pictureConversions?.asking == null && !textFromImage.choosing,
                 onShapeSettingsChange = onShapeSettingsChange,
                 onInkSettingsChange = onInkSettingsChange,
                 canvasDark = canvasDark,
@@ -475,6 +500,10 @@ internal fun WorkspaceContent(
             }
             StorageErrorBanner(state.storageError)
             state.graphError?.let { StatusBanner(it) }
+            pictureConversions?.let { conversions ->
+                com.vivenotes.ui.ribbon.PictureConversionMessage(conversions)
+                com.vivenotes.ui.ribbon.PictureConversionBar(conversions)
+            }
 
             if (state.activeTab == RibbonTab.MdTypist) {
                 MdTypistPage(state, mdTypistDraft, pageCanvas, Modifier.fillMaxSize())
@@ -555,7 +584,8 @@ internal fun WorkspaceContent(
                         developmentBuild = developmentBuild,
                         debugLog = debugLog,
                         onCloseInkMath = { inkMath = null; openPane = null },
-                        aiModels = aiModels
+                        aiModels = aiModels,
+                        onOfferBestModel = { bestModelReport = it },
                     )
 
                 }
@@ -595,7 +625,10 @@ internal fun WorkspaceContent(
             bindings = bindings,
             onBindingsChange = onBindingsChange,
             confirmResetShortcuts = confirmResetShortcuts,
-            onDismissReset = { confirmResetShortcuts = false }
+            onDismissReset = { confirmResetShortcuts = false },
+            bestModels = aiModels,
+            bestModelReport = bestModelReport,
+            onDismissBestModel = { bestModelReport = null },
         )
         // Over the workspace rather than in its place: the canvas under it measures what lands.
         val importSource = importRequests.source
@@ -604,6 +637,7 @@ internal fun WorkspaceContent(
             com.vivenotes.ui.ribbon.file.ImportFileWindow(importer, importSource, { currentState }, onStateChange,
                 pictures, placement, debugLog, onDismiss = importRequests::close)
         }
+        pictureConversions?.let { com.vivenotes.ui.ribbon.PictureLayoutQuestion(it) }
         graphSliders?.let { id -> state.selectedPage?.document?.outlines?.firstOrNull { it.id == id } as? Outline.Graph }
             ?.let { graph ->
                 GraphSlidersDialog(

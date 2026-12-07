@@ -90,6 +90,8 @@ fun App(
     mdTypistExporter: MdTypistExporter? = null,
     mdTypistAiSettings: LocalAiSettings = LocalAiSettings(),
     onMdTypistAiSettingsChange: (LocalAiSettings) -> Unit = {},
+    /** Convert to text's reader of pictures; without it the picture toolkit offers no conversion. */
+    pictureReader: com.vivenotes.picturereading.PictureReader? = null,
     appVersion: String = Strings.development,
     search: com.vivenotes.search.ContentSearchService? = null,
     debugLog: DebugLog = remember { DebugLog() },
@@ -103,6 +105,8 @@ fun App(
     onDarkThemeChange: (Boolean) -> Unit = {},
     /** The platform's updater: its dialog opens over the workspace once the notebooks are open, and About checks with it. */
     updates: AppUpdates? = null,
+    /** The setup the first launch is doing in the background, for the top bar's badge. */
+    firstLaunchTasks: kotlinx.coroutines.flow.Flow<Set<com.vivenotes.startup.FirstLaunchTask>>? = null,
 ) {
     val state by session.state.collectAsState()
     val fileActions = remember(session, notebookFiles, pdfExporter, fileImporter) {
@@ -140,9 +144,10 @@ fun App(
                     mdTypistConverter = mdTypistConverter, mdTypistExporter = mdTypistExporter,
                     mdTypistAiSettings = mdTypistAiSettings,
                     onMdTypistAiSettingsChange = onMdTypistAiSettingsChange,
+                    pictureReader = pictureReader,
                     appVersion = appVersion, search = search, onOpenSearchPage = session::openSearchPage,
                     debugLog = debugLog, developmentBuild = developmentBuild, onDarkThemeChange = onDarkThemeChange,
-                    updates = updates)
+                    updates = updates, firstLaunchTasks = firstLaunchTasks)
                 updates?.let { UpdateDialog(it) }
             }
         }

@@ -43,6 +43,8 @@ internal class DocumentCommands(
     val setDefaultFontFamily: (String) -> Unit,
     val setDefaultFontSize: (Int) -> Unit,
     val clearMark: (Mark, TextSelection?) -> Unit,
+    /** A highlight swatch: toggles that ink on the text and makes it the one the marker lays next. */
+    val pickHighlight: (Int, TextSelection?) -> Unit,
     val clearFormatting: (TextSelection?) -> Unit,
     val setBlockType: (BlockType, TextSelection?) -> Unit,
     val align: (Align, TextSelection?) -> Unit,
@@ -56,6 +58,9 @@ internal class DocumentCommands(
     val insertPicture: ((PictureSource) -> Unit)?,
     /** The Picture menu's entries this computer can serve, asked each time the menu opens. */
     val pictureSources: suspend () -> List<PictureSource> = { listOf(PictureSource.Device) },
+    /** The Picture menu's Text from image, the same command as File ▸ Import's; null where nothing reads pictures. */
+    val textFromImage: (() -> Unit)? = null,
+    val textFromImageAvailable: Boolean = false,
 )
 
 /**
@@ -76,6 +81,9 @@ internal fun DocumentTab(
     onEditorDefaultsChange: (EditorDefaults) -> Unit = {},
     /** Opens the Picture menu's Search online and Camera windows over the workspace. */
     onPictureDialog: (PictureDialog) -> Unit = {},
+    /** File ▸ Import ▸ Text from image, offered in the Picture menu too; null where nothing reads pictures. */
+    onTextFromImage: (() -> Unit)? = null,
+    textFromImageAvailable: Boolean = false,
     log: DebugLog = DebugLog(),
 ) {
     var wordsAtPress by remember { mutableStateOf<WordSelections?>(null) }
@@ -175,6 +183,11 @@ internal fun DocumentTab(
             setDefaultFontFamily = { family -> setDefaults(state.editorDefaults.copy(fontFamily = family)) },
             setDefaultFontSize = { size -> setDefaults(state.editorDefaults.copy(fontSize = size)) },
             clearMark = { mark, selection -> edit(selection) { clearSelectedMark(mark) } },
+            pickHighlight = { ink, selection ->
+                val next = state.editorDefaults.copy(highlight = ink).normalized()
+                edit(selection) { setEditorDefaults(next).toggleSelectedMark(Mark.Highlight(ink)) }
+                onEditorDefaultsChange(next)
+            },
             clearFormatting = { selection -> edit(selection) { clearSelectedFormatting() } },
             setBlockType = { type, selection -> edit(selection) { setSelectedBlockType(type) } },
             align = { align, selection -> edit(selection) { alignSelectedText(align) } },
@@ -188,6 +201,8 @@ internal fun DocumentTab(
             insertLink = { label, url, selection -> edit(selection) { insertLink(label, url) } },
             insertPicture = insertPicture,
             pictureSources = pictureSources,
+            textFromImage = onTextFromImage,
+            textFromImageAvailable = textFromImageAvailable,
         ),
         colorSelection = colorSelection,
         fontFamily = state.fontFamilyChoice,

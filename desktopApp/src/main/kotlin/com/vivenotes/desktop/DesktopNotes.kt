@@ -3,6 +3,8 @@ package com.vivenotes.desktop
 import com.vivenotes.ai.AiModelStore
 import com.vivenotes.ai.LocalAiHttpClient
 import com.vivenotes.ai.LocalAiSettings
+import com.vivenotes.ai.FirstLaunchGraphicsCard
+import com.vivenotes.ai.GpuAccelerator
 import com.vivenotes.data.NotebookFiles
 import com.vivenotes.math.BundledMathRuntime
 import com.vivenotes.math.MathEngineRuntime
@@ -15,6 +17,7 @@ import com.vivenotes.data.PictureLibrary
 import com.vivenotes.data.onlineImageSearch
 import com.vivenotes.desktop.camera.desktopCamera
 import com.vivenotes.diagnostics.DebugLog
+import com.vivenotes.startup.FirstLaunchTask
 import com.vivenotes.workspace.WorkspaceSession
 import com.vivenotes.workspace.formatCreated
 import com.vivenotes.workspace.formatUpdated
@@ -70,6 +73,16 @@ internal class DesktopNotes(
     private val inkSource: InkSource = library.repository,
     /** The recognition models in the data directory, managed from Settings → Models. */
     val aiModels: AiModelStore? = null,
+    /**
+     * The graphics card the OCR and layout models run on, once the WebGPU runtime is installed and
+     * the card's self-test has found it faster than the processor; null runs them on the processor.
+     */
+    val graphicsCard: GpuAccelerator? = null,
+    /**
+     * The first launch's choice between the processor and [graphicsCard], which sets the switch
+     * for the user; started with the notes.
+     */
+    private val graphicsCardChoice: FirstLaunchGraphicsCard? = null,
     /** The math engine's Python and SymPy: the package's own, or installed by uv at launch. */
     val mathRuntime: MathEngineRuntime? = null,
     private val inkStore: InkSettingsFile? = null,
@@ -78,9 +91,18 @@ internal class DesktopNotes(
     private val localAiStore: LocalAiSettingsFile? = null,
     /** Scratch space for this profile: where Import ▸ File stages the document it reads. */
     private val cacheDirectory: File = File(System.getProperty("java.io.tmpdir"), "vivenotes-cache"),
+    /** The page to open on at launch, and where the one settled on is written for the next. */
+    private val lastPageStore: LastPageFile? = null,
+    lastPageDelay: Duration = WorkspaceSession.LAST_PAGE_DELAY_MILLIS.milliseconds,
 ) {
+    /** The process's one recognition engine, for Draw's math and Convert to text alike. */
+    private val recognitionDelegate = lazy {
+        aiModels?.let { com.vivenotes.ai.OnnxInkRecognitionEngine(it, log = log, graphicsCard = graphicsCard) }
+    }
     private val drawMathDelegate = lazy {
-        if (aiModels != null && mathRuntime != null) com.vivenotes.ai.DesktopDrawMath(aiModels, mathRuntime.engine, log) else null
+        if (aiModels != null && mathRuntime != null) {
+            com.vivenotes.ai.DesktopDrawMath(aiModels, mathRuntime.engine, log, recognitionDelegate.value)
+        } else null
     }
     val drawMath: com.vivenotes.ui.ribbon.draw.DrawMath? get() = drawMathDelegate.value
     private val mdTypistConverterDelegate = lazy {
@@ -92,6 +114,33 @@ internal class DesktopNotes(
     val mdTypistExporter: com.vivenotes.ui.ribbon.mdtypist.MdTypistExporter get() = mdTypistExporterDelegate.value
     var localAiSettings by mutableStateOf(localAiStore?.load() ?: LocalAiSettings())
         private set
+
+    /** PaddleOCR-VL's server when its package is installed (Settings → Models): started on demand. */
+    private val pictureRuntime = lazy {
+        aiModels?.let { models ->
+            com.vivenotes.picturereading.PictureVlRuntime({ models.installedPictureReader() }, log,
+                logFile = File(cacheDirectory, "paddleocr-vl.log"))
+        }
+    }
+
+    /**
+     * Convert to text's reader of pictures, on the shared engine; none without the models. With
+     * PaddleOCR-VL installed it reads through that; `VIVE_PICTURE_VL_URL` names a developer's own
+     * PaddleOCR-VL server (llama-server with `-sp`) to read through instead.
+     */
+    val pictureReader: com.vivenotes.picturereading.PictureReader? by lazy {
+        val models = aiModels ?: return@lazy null
+        val server = System.getenv("VIVE_PICTURE_VL_URL")?.takeIf(String::isNotBlank)
+        val vl: (suspend () -> com.vivenotes.picturereading.PictureVlModel?)? = if (server != null) {
+            log.event("picture") { "PaddleOCR-VL server configured" }
+            val client = com.vivenotes.picturereading.PictureVlClient(server, log)
+            ({ client.takeIf { it.available() } })
+        } else pictureRuntime.value?.let { runtime -> ({ runtime.model() }) }
+        recognitionDelegate.value?.let { com.vivenotes.picturereading.DesktopPictureReader(it, models, log, vl) }
+    }
+    /** The setup this launch is doing by itself, for the top bar's badge; empty once it is done. */
+    val firstLaunchTasks: kotlinx.coroutines.flow.Flow<Set<FirstLaunchTask>> =
+        com.vivenotes.startup.firstLaunchTasks(mathRuntime, aiModels, graphicsCardChoice?.running)
     val search = com.vivenotes.search.DesktopContentSearch(library.repository, library.attachments,
         com.vivenotes.search.SearchProcessPool(log = log), log)
     /** What browsers and documents copy as HTML, so a paste keeps their headings, lists and marks. */
@@ -110,7 +159,20 @@ internal class DesktopNotes(
         shapeSettings = shapeSettings, inkSettings = inkSettings, recognitionSettings = recognitionSettings,
         log = log, inkSource = inkSource,
         maySeedStarter = sync?.accounts?.let { accounts -> { accounts.maySeedStarter() } },
-        remoteInk = sync?.accounts?.remoteInk, notebookCloud = sync?.notebookCloud)
+        remoteInk = sync?.accounts?.remoteInk, notebookCloud = sync?.notebookCloud,
+        lastPage = lastPageStore?.load(), onLastPage = ::rememberLastPage,
+        lastPageDelayMillis = lastPageDelay.inWholeMilliseconds)
+
+    /** Once per page settled on, never per click; a failed write leaves the earlier page for next launch. */
+    private fun rememberLastPage(page: com.vivenotes.workspace.LastPage) {
+        val store = lastPageStore ?: return
+        try {
+            store.save(page)
+        } catch (error: Exception) {
+            log.failure("settings", "save last page", error)
+        }
+    }
+
     init {
         // What undo, redo and the clipboard can still put back on a page; the picture sweep asks.
         library.attachments.hold(session) { session.heldPictures() }
@@ -223,7 +285,7 @@ internal class DesktopNotes(
 
     /** Pictures for a window: its file dialog opens over [owner]. */
     fun pictures(owner: Frame?): PictureLibrary =
-        DesktopPictures(library.attachments, onlineImages, camera) { choosePictureFile(owner) }
+        DesktopPictures(library.attachments, onlineImages, camera) { title -> choosePictureFile(owner, title) }
 
     /** `.vive` export and import for a window: their file dialogs open over [owner]. */
     fun notebookFiles(owner: Frame?): NotebookFiles = DesktopNotebookFiles(
@@ -258,6 +320,16 @@ internal class DesktopNotes(
         log.event("app") { "session starting" }
         session.start()
         sync?.start()
+        graphicsCardChoice?.start()
+        // Each task logs its own steps; this says when the setup as a whole begins and ends.
+        CoroutineScope(scope.coroutineContext + sessionJob).launch {
+            var running = emptySet<FirstLaunchTask>()
+            firstLaunchTasks.collect { tasks ->
+                if (tasks.isNotEmpty()) log.event("app") { "first launch tasks: ${tasks.joinToString()}" }
+                else if (running.isNotEmpty()) log.event("app") { "first launch tasks done" }
+                running = tasks
+            }
+        }
         // Off the UI thread: a backup copies the whole database.
         maintenance = scope.launch(Dispatchers.IO) {
             while (isActive) {
@@ -302,6 +374,12 @@ internal class DesktopNotes(
                     // package that later reads as installed.
                     if (drawMathDelegate.isInitialized()) drawMathDelegate.value?.close()
                     if (mdTypistConverterDelegate.isInitialized()) mdTypistConverterDelegate.value?.close()
+                    if (recognitionDelegate.isInitialized()) recognitionDelegate.value?.close()
+                    if (pictureRuntime.isInitialized()) pictureRuntime.value?.close()
+                    // Before the card it waits on; a choice under way is made at the next launch.
+                    graphicsCardChoice?.close()
+                    // After the engine, whose sessions were the card's; a self-test under way stops.
+                    graphicsCard?.close()
                     aiModels?.close()
                     mathRuntime?.close()
                     search.close()
@@ -320,6 +398,10 @@ internal class DesktopNotes(
         fun open(profile: DesktopProfile = DesktopProfile.fromProperty(), log: DebugLog = DebugLog()): DesktopNotes {
             val directories = profile.directories()
             val library = NotesLibrary.open(directories.data, directories.cache, log)
+            // One file for the model choices and the graphics card's verdict alike.
+            val aiSettings = AiSettingsFile(File(directories.config, "ai.properties"))
+            val aiModels = AiModelStore(File(directories.data, AiModelStore.DIRECTORY), aiSettings, log = log, autoDownload = true)
+            val graphicsCard = GpuAccelerator(aiModels, aiSettings, log)
             return DesktopNotes(library, MainScope(),
                 interfaceStore = InterfaceSettingsFile(File(directories.config, "interface.properties")),
                 viewStore = ViewSettingsFile(File(directories.config, "view.properties")),
@@ -330,10 +412,12 @@ internal class DesktopNotes(
                 localAiStore = LocalAiSettingsFile(File(directories.config, "local-ai.properties")),
                 keyStore = KeyBindingsFile(File(directories.config, "keyboard.properties")),
                 inputStore = InputSettingsFile(File(directories.config, "input.properties")),
+                lastPageStore = LastPageFile(File(directories.config, "last-page.properties")),
                 thumbnails = DesktopVideoThumbnails(File(directories.data, "video_thumbnails")), log = log,
                 sync = DesktopSync(library, profile, DesktopSyncIdentity.current(profile, DesktopBuildInfo.version), log),
-                aiModels = AiModelStore(File(directories.data, AiModelStore.DIRECTORY),
-                    AiSettingsFile(File(directories.config, "ai.properties")), log = log, autoDownload = true),
+                aiModels = aiModels,
+                graphicsCard = graphicsCard,
+                graphicsCardChoice = FirstLaunchGraphicsCard(aiModels, graphicsCard, log),
                 mathRuntime = BundledMathRuntime.forThisApp(File(directories.data, UvMathRuntime.DIRECTORY), log),
                 cacheDirectory = directories.cache)
         }

@@ -1,7 +1,9 @@
 package com.vivenotes.ai
 
 import com.vivenotes.diagnostics.DebugLog
+import com.vivenotes.platform.ChildJvm
 import java.io.File
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -9,7 +11,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -43,14 +48,30 @@ class RecognitionStartupTest {
             val text = output.readText()
             assertEquals(0, process.exitValue(), text.takeLast(6000))
             assertTrue(text.contains("unused recognition lifecycle passed"))
+            assertTrue(text.contains("unused graphics card left alone"))
             val initialized = Regex("Initializing '([^']+)'").findAll(text).map { it.groupValues[1] }.toSet()
             assertTrue("com/vivenotes/ai/OnnxInkRecognitionEngine" in initialized, "Missing JVM initialization evidence")
+            assertTrue("com/vivenotes/ai/GpuAccelerator" in initialized, "Missing graphics card initialization evidence")
             assertFalse("ai/onnxruntime/OrtEnvironment" in initialized, "Unused engine initialized ONNX environment")
+            assertFalse("com/vivenotes/ai/GpuSelfTest" in initialized, "Unused graphics card ran its self-test here")
             assertFalse("ai/onnxruntime/OnnxRuntime" in initialized, "Unused engine loaded ONNX JNI")
             assertFalse("com/vivenotes/ai/NativeCtcDecoder" in initialized, "Unused engine prepared its text decoder")
         } finally {
             process.destroyForcibly().waitFor()
         }
+    }
+
+    /**
+     * The self-test is a JVM started from [ChildJvm.java]. On Windows every JVM started without a
+     * console has a console host as a child too, which is no self-test.
+     */
+    @Test
+    fun onlyAJavaChildCountsAsASelfTest() {
+        assertTrue(isJavaLauncher(ChildJvm.java().path))
+        assertTrue(isJavaLauncher("""C:\Program Files\Java\jdk-27.0.1\bin\java.exe"""))
+        assertTrue(isJavaLauncher("/usr/lib/jvm/java-27-openjdk/bin/java"))
+        assertFalse(isJavaLauncher("""C:\Windows\System32\conhost.exe"""))
+        assertFalse(isJavaLauncher("/usr/bin/javac"))
     }
 
     @Test
@@ -152,9 +173,24 @@ class RecognitionStartupTest {
 object RecognitionUnusedProcess {
     @JvmStatic
     fun main(args: Array<String>) = runBlocking {
+        // The runtime installed and the card adopted for this very computer: still nothing is read,
+        // registered or started until a session asks for the card.
+        val adopted = GpuVerdict(MessageDigest.getInstance("SHA-256").digest(gpuVerdictFingerprint().encodeToByteArray()).hex(),
+            GpuOutcome.Faster, adapter = 0)
+        val accelerator = GpuAccelerator(
+            installs = MutableStateFlow(AiModelInstallState.Installed),
+            installedLibrary = { File(args.single(), "libonnxruntime_providers_webgpu.so") },
+            preferences = InMemoryAiModelPreferences(gpuVerdict = adopted),
+            log = DebugLog(enabled = true),
+            fingerprint = ::gpuVerdictFingerprint,
+            selfTest = ChildJvmGpuSelfTest(),
+            nameOf = { null },
+            register = ::registerGpuRuntime,
+            dispatcher = Dispatchers.IO,
+        )
         val models = AiModelStore(File(args.single(), "models"))
         try {
-            val engine = OnnxInkRecognitionEngine(models)
+            val engine = OnnxInkRecognitionEngine(models, graphicsCard = accelerator)
             engine.close()
             engine.close()
             imageOf(8, 8) { _, _ -> WHITE }.use { image ->
@@ -166,5 +202,17 @@ object RecognitionUnusedProcess {
             models.close()
         }
         println("unused recognition lifecycle passed")
+
+        delay(500)
+        check(accelerator.state.value == GpuAcceleration.Unknown) { "the accelerator acted by itself: ${accelerator.state.value}" }
+        accelerator.close()
+        // Windows gives every JVM started without a console a console host (conhost.exe) of its own.
+        val started = ProcessHandle.current().children().filter { child -> child.info().command().map(::isJavaLauncher).orElse(true) }
+        check(started.count() == 0L) { "a self-test process was started" }
+        println("unused graphics card left alone")
     }
 }
+
+/** Whether [command], a process's executable as [ProcessHandle.Info.command] gives it, is a Java launcher. */
+internal fun isJavaLauncher(command: String): Boolean =
+    command.substringAfterLast('/').substringAfterLast('\\').lowercase() in setOf("java", "java.exe")

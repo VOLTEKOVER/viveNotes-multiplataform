@@ -64,6 +64,7 @@ internal fun WorkspaceDockedPane(
     debugLog: DebugLog,
     onCloseInkMath: () -> Unit,
     aiModels: AiModels?,
+    onOfferBestModel: (com.vivenotes.ai.HardwareReport) -> Unit = {},
 ) {
     if (state.filePane.docked && fileActions != null) {
         VerticalDivider(modifier = Modifier.fillMaxHeight(),
@@ -136,7 +137,7 @@ internal fun WorkspaceDockedPane(
                 else if (inkMathValid) InkMathPane(request, math, showInterpretation = developmentBuild,
                     log = debugLog, onPlaceGraph = place, onClose = onCloseInkMath)
             }
-            DockedPane.Models -> ModelsPane(aiModels, onClose = onClosePane)
+            DockedPane.Models -> ModelsPane(aiModels, search, onOfferBestModel = onOfferBestModel, onClose = onClosePane)
         }
     }
 }

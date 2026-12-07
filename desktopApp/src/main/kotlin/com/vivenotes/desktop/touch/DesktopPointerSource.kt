@@ -1,7 +1,9 @@
 package com.vivenotes.desktop.touch
 
+import com.vivenotes.byteink.compose.InkHoverEvent
 import com.vivenotes.byteink.compose.NativeInkInputSource
 import com.vivenotes.diagnostics.DebugLog
+import com.vivenotes.ui.canvas.StylusHover
 import java.awt.Window
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
@@ -13,8 +15,17 @@ import javax.swing.SwingUtilities
 /** Connects ByteInk's native Windows/tablet-v2 capture to the entire Compose UI. */
 internal object DesktopPointerSource {
     private val attached = WeakHashMap<Window, Unit>()
+    /** Once per run: the first hovering pen, which shows the platform reports hover at all. */
+    private var hovered = false
 
-    fun attach(window: Window, injector: ComposeTouchInjector, log: DebugLog, onNativeAttached: () -> Unit = {}) {
+    /** [stylusHover] is the window content's, raised while a pen moves the mouse there (native Wayland). */
+    fun attach(
+        window: Window,
+        injector: ComposeTouchInjector,
+        log: DebugLog,
+        stylusHover: StylusHover? = null,
+        onNativeAttached: () -> Unit = {},
+    ) {
         check(SwingUtilities.isEventDispatchThread())
         if (!injector.hasComposeContent(window)) return
         if (attached.put(window, Unit) != null) return
@@ -24,15 +35,20 @@ internal object DesktopPointerSource {
         // primary-authoring X11 source also selects the mouse and cannot forward its other buttons.
         if (!windows && !wayland) return
         val queue = TouchAwareEventQueue.install()
+        // Native Wayland reports a hovering pen, which moves no pointer there once tablet-v2 is bound;
+        // it moves the mouse instead, as the pen itself does on X11 and Windows.
         val frames = NativePointerFrames(window, mouse = !wayland, touch = windows, emit = injector::accept,
-            offset = { if (windows) window.insets.let { it.left.toDouble() to it.top.toDouble() } else 0.0 to 0.0 })
+            offset = { if (windows) window.insets.let { it.left.toDouble() to it.top.toDouble() } else 0.0 to 0.0 },
+            onHover = queue::penHover, onHoverEnd = queue::penHoverEnd, stylusHover = stylusHover)
         var subscription: AutoCloseable? = null
         var surfaceWait: javax.swing.Timer? = null
         fun stop() {
             surfaceWait?.stop()
             surfaceWait = null
             queue.nativeMouseWindows.remove(window)
+            queue.mouseUsed.remove(window)
             frames.cancel()
+            frames.endHover()
             val old = subscription
             subscription = null
             try { old?.close() } catch (failure: Exception) { log.failure("input", "close native pointers", failure) }
@@ -50,12 +66,21 @@ internal object DesktopPointerSource {
                 val source = NativeInkInputSource(window, nativeHandle,
                     pixelsPerLocalUnit = { if (wayland) 1f else window.graphicsConfiguration.defaultTransform.scaleX.toFloat() },
                     onFailure = { failure -> stop(); log.failure("input", "native pointers", failure) })
+                source.onHover = { event ->
+                    if (!hovered && event is InkHoverEvent.Move) {
+                        hovered = true
+                        log.event("input") { "first pen hover: ${source.backend}" }
+                    }
+                    frames.hover(event)
+                }
                 subscription = source.subscribe(frames::accept)
                 surfaceWait?.stop()
                 surfaceWait = null
                 // X11/Windows also deliver real primary mouse packets. Feeding those here avoids
                 // a promoted mouse press racing a native stylus press on AWT's separate queue.
                 if (!wayland) queue.nativeMouseWindows[window] = { source.isReady }
+                // On native Wayland the mouse itself, once used, takes over from a pen that moved it.
+                else queue.mouseUsed[window] = frames::mouseUsed
                 log.event("input") { "native pointers attached: ${source.backend}" }
                 // A hook installed after ByteInk's is called first and can read PEN_FLAGS before
                 // ByteInk replaces the WM_POINTER message with WM_NULL.

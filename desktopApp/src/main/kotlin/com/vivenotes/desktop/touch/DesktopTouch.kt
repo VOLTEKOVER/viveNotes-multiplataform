@@ -1,6 +1,7 @@
 package com.vivenotes.desktop.touch
 
 import com.vivenotes.diagnostics.DebugLog
+import com.vivenotes.ui.canvas.StylusHover
 import java.awt.IllegalComponentStateException
 import java.awt.Window
 import java.awt.event.WindowAdapter
@@ -92,18 +93,24 @@ internal object DesktopTouch {
 
     private fun injector(log: DebugLog): ComposeTouchInjector = injector ?: ComposeTouchInjector(log).also { injector = it }
 
-    fun attachPointers(window: Window, log: DebugLog, onNativeAttached: () -> Unit = {}) {
+    /** [stylusHover] is [window]'s content's, raised while a pen moves the mouse there; other windows have none. */
+    fun attachPointers(
+        window: Window,
+        log: DebugLog,
+        stylusHover: StylusHover? = null,
+        onNativeAttached: () -> Unit = {},
+    ) {
         if (!enabled) return
         if (!observingWindows) {
             observingWindows = true
             window.toolkit.addAWTEventListener({ event ->
                 if (event is WindowEvent && event.id == WindowEvent.WINDOW_OPENED) {
                     attachX11(event.window, log)
-                    DesktopPointerSource.attach(event.window, injector(log), log, onNativeAttached)
+                    DesktopPointerSource.attach(event.window, injector(log), log, onNativeAttached = onNativeAttached)
                 }
             }, java.awt.AWTEvent.WINDOW_EVENT_MASK)
         }
-        DesktopPointerSource.attach(window, injector(log), log, onNativeAttached)
+        DesktopPointerSource.attach(window, injector(log), log, stylusHover, onNativeAttached)
     }
 
     private var observingWindows = false
