@@ -1,13 +1,8 @@
 package com.vivenotes.desktop
 
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -19,8 +14,6 @@ import com.vivenotes.desktop.touch.DesktopTouch
 import com.vivenotes.desktop.update.DesktopUpdates
 import com.vivenotes.diagnostics.DebugLog
 import com.vivenotes.localization.Localization
-import com.vivenotes.workspace.LocalPenHaptics
-import com.vivenotes.workspace.PenHaptics
 import com.vivenotes.workspace.PenHardwareEvents
 import kotlinx.coroutines.runBlocking
 import java.awt.Dimension

@@ -1,6 +1,6 @@
 package com.vivenotes.workspace
 
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 
 /**
  * The pen's own haptic motor, as the workspace drives it — Windows offers it through the pen
@@ -43,4 +43,4 @@ fun penHapticFeel(tool: InkTool?, brush: InkBrush): PenHapticFeel? = when (tool)
 }
 
 /** Where the pen's motor driver is, when this machine has one to offer. */
-val LocalPenHaptics = staticCompositionLocalOf<PenHaptics?> { null }
+val LocalPenHaptics = compositionLocalOf<PenHaptics?> { null }

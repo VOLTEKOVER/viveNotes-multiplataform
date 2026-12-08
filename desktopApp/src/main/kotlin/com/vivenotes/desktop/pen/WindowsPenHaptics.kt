@@ -160,24 +160,37 @@ internal class WindowsPenHaptics private constructor(
     /** PenDevice.GetFromPointerId → the pen's controller, and what the controller can play. */
     private fun resolve(pointerId: Long): Pen? {
         native.diagnosis = "start"
-        val device = native.fromPointerId(pointerId) ?: return null
-        val pen2 = native.queryInterface(device, native.penDevice2Id) ?: return null
+        // Every interface a getter hands back owns a reference; when resolution stops short, the
+        // links already acquired are released rather than leaked until the process ends.
+        val owned = ArrayList<MemorySegment>()
+        fun fail(): Pen? {
+            owned.asReversed().forEach { native.release(it) }
+            return null
+        }
+        val device = native.fromPointerId(pointerId) ?: return fail()
+        owned.add(device)
+        val pen2 = native.queryInterface(device, native.penDevice2Id) ?: return fail()
+        owned.add(pen2)
         native.diagnosis = "IPenDevice2"
-        val controller = native.readObject(pen2, SLOT_PEN_HAPTICS_CONTROLLER) ?: return null
+        val controller = native.readObject(pen2, SLOT_PEN_HAPTICS_CONTROLLER) ?: return fail()
+        owned.add(controller)
         native.diagnosis = "controller"
-        val vector = native.readObject(controller, SLOT_SUPPORTED_FEEDBACK) ?: return null
+        val vector = native.readObject(controller, SLOT_SUPPORTED_FEEDBACK) ?: return fail()
+        owned.add(vector)
         native.diagnosis = "supported feedback"
         val size = native.vectorSize(vector)
-        if (size == 0) { native.diagnosis = "no supported feedback"; return null }
+        if (size <= 0) { native.diagnosis = "no supported feedback"; return fail() }
         val feedbacks = ArrayList<MemorySegment>(size)
         val waveforms = ArrayList<Int>(size)
         for (index in 0 until size) {
             val feedback = native.elementAt(vector, index) ?: continue
-            val waveform = native.feedbackWaveform(feedback) ?: continue
+            val waveform = native.feedbackWaveform(feedback)
+            if (waveform == null) { native.release(feedback); continue }
+            owned.add(feedback)
             feedbacks.add(feedback)
             waveforms.add(waveform)
         }
-        return Pen(controller, feedbacks, waveforms, feedbacks.asReversed() + listOf(controller, pen2, device))
+        return Pen(controller, feedbacks, waveforms, owned)
     }
 
     /** One pen's haptic chain: every link ref-counted by its getter, released together. */
@@ -188,7 +201,7 @@ internal class WindowsPenHaptics private constructor(
         private val owned: List<MemorySegment>,
     ) {
         fun feedbackOf(waveform: Int): MemorySegment? = feedbacks.getOrNull(waveforms.indexOf(waveform))
-        fun release(native: Native) { owned.forEach { native.release(it) } }
+        fun release(native: Native) { owned.asReversed().forEach { native.release(it) } }
     }
 
     /** The WinRT calls and objects the motor needs, held for as long as the driver lives. */
